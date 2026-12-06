@@ -1,7 +1,10 @@
 # xmip-core-authenticate-saml
 
-Authenticate by saml: verifies an assertion's signature and conditions against the `IdP` certificate. A technology of
+Authenticate by SAML (Security Assertion Markup Language): verifies an assertion's signature and conditions against the identity provider's (IdP) certificate. A technology of
 [xmip-core-authenticate](https://github.com/xmip-io/xmip-core-authenticate).
+
+It is inward alone: Xmip presents no assertion. `xmip-service` does not link
+it (open problem 33).
 
 It verifies an enveloped XML signature inside the assertion — RSA-SHA256 over
 the exclusively canonicalized `SignedInfo`, SHA-256 over the assertion without
