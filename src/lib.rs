@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A Party's bytes and text are read here: every offset, length and index is
+// checked and refused when it does not fit, never wrapped or a panic.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Authenticate by saml: verifies an assertion's signature and conditions
 //! against the `IdP` certificate.
@@ -62,7 +65,7 @@ use codec::civil::CivilTime;
 use context::Verified;
 use identify::Presented;
 use identify::UserPrincipalName;
-use identify::evidence::{self, SAML_ASSERTION};
+use identify::evidence::SAML_ASSERTION;
 use identify::saml;
 use rsa::PublicKey;
 use rsa::pkcs8::DecodePublicKey;
@@ -84,13 +87,15 @@ impl IdpCertificate {
     /// Where the bytes are not an X.509 certificate, or its key is not RSA.
     pub fn from_certificate(certificate: &[u8]) -> Result<Self, AuthenticateError> {
         let der = to_der(certificate)?;
-        let parsed = Certificate::read(&der).map_err(|_| {
-            AuthenticateError::new("the IdP certificate is not an X.509 certificate")
+        let parsed = Certificate::read(&der).map_err(|cause| {
+            AuthenticateError::new(format!(
+                "the IdP certificate is not an X.509 certificate: {cause}"
+            ))
         })?;
-        let key = PublicKey::from_public_key_der(&parsed.public_key_info).map_err(|_| {
-            AuthenticateError::new(
-                "the IdP certificate's key is not RSA, which is all this gate reads",
-            )
+        let key = PublicKey::from_public_key_der(&parsed.public_key_info).map_err(|cause| {
+            AuthenticateError::new(format!(
+                "the IdP certificate's key is not RSA, which is all this gate reads: {cause}"
+            ))
         })?;
         Ok(Self { key })
     }
@@ -107,7 +112,7 @@ impl IdpCertificate {
 /// are PEM (`codec::pem`, the estate's one reader), the bytes as they are
 /// otherwise.
 fn to_der(bytes: &[u8]) -> Result<Cow<'_, [u8]>, AuthenticateError> {
-    let text = core::str::from_utf8(bytes).unwrap_or_default();
+    let text = str::from_utf8(bytes).unwrap_or_default();
     if !text.contains("-----BEGIN ") {
         return Ok(Cow::Borrowed(bytes));
     }
@@ -303,12 +308,16 @@ impl Authenticator for Verifier {
     }
 
     fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
-        let encoded = presented.proof(evidence::SAML_ASSERTION).ok_or_else(|| {
+        let encoded = presented.proof(SAML_ASSERTION).ok_or_else(|| {
             AuthenticateError::new(format!("no {SAML_ASSERTION} proof was presented"))
         })?;
         let bytes = saml::decode(encoded)?;
-        let xml = String::from_utf8(bytes)
-            .map_err(|_| AuthenticateError::new("the SAML assertion is not UTF-8 XML"))?;
+        let xml = String::from_utf8(bytes).map_err(|cause| {
+            AuthenticateError::new(format!(
+                "the SAML assertion is not UTF-8 XML: {}",
+                cause.utf8_error()
+            ))
+        })?;
         if xml.contains("EncryptedAssertion") {
             return Err(AuthenticateError::new(
                 "the SAML response carries an EncryptedAssertion, which this gate cannot open",
@@ -367,8 +376,9 @@ fn instant(text: &str) -> Result<i64, AuthenticateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature::tests::signed_assertion;
+    use crate::signature::tests::{self_signed_certificate, signed_assertion, signed_with};
     use rsa::PrivateKey;
+    use std::assert_matches;
     use std::fmt::Write as _;
 
     const NOW: i64 = 1_800_000_000; // 2027-01-15T08:00:00Z.
@@ -420,16 +430,9 @@ mod tests {
             "<ds:Object><saml:Subject><saml:NameID>admin</saml:NameID>",
             "</saml:Subject></ds:Object>"
         );
-        let xml = crate::signature::tests::signed_with(
-            &private,
-            "_a1",
-            &within_window("party-x"),
-            planted,
-        );
-        let claim = Presented::passed(mechanism::saml(), "admin").with_proof(
-            evidence::SAML_ASSERTION,
-            codec::base64::encode(xml.as_bytes()),
-        );
+        let xml = signed_with(&private, "_a1", &within_window("party-x"), planted);
+        let claim = Presented::passed(mechanism::saml(), "admin")
+            .with_proof(SAML_ASSERTION, codec::base64::encode(xml.as_bytes()));
 
         let failure = verifier(&private)
             .verify(&claim)
@@ -481,10 +484,8 @@ mod tests {
     }
 
     fn presented(assertion: &str) -> Presented {
-        Presented::passed(mechanism::saml(), "party-x").with_proof(
-            evidence::SAML_ASSERTION,
-            codec::base64::encode(assertion.as_bytes()),
-        )
+        Presented::passed(mechanism::saml(), "party-x")
+            .with_proof(SAML_ASSERTION, codec::base64::encode(assertion.as_bytes()))
     }
 
     #[test]
@@ -528,10 +529,8 @@ mod tests {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let xml = signed_assertion(private, &id, &body);
-        Presented::passed(mechanism::saml(), subject).with_proof(
-            evidence::SAML_ASSERTION,
-            codec::base64::encode(xml.as_bytes()),
-        )
+        Presented::passed(mechanism::saml(), subject)
+            .with_proof(SAML_ASSERTION, codec::base64::encode(xml.as_bytes()))
     }
 
     fn jane() -> UserPrincipalName {
@@ -652,7 +651,7 @@ mod tests {
     #[test]
     fn an_encrypted_assertion_is_refused_rather_than_passed() {
         let claim = Presented::passed(mechanism::saml(), "party-x").with_proof(
-            evidence::SAML_ASSERTION,
+            SAML_ASSERTION,
             codec::base64::encode(
                 "<samlp:Response><EncryptedAssertion/></samlp:Response>".as_bytes(),
             ),
@@ -680,11 +679,11 @@ mod tests {
 
     #[test]
     fn an_idp_certificate_in_pem_is_read_for_its_rsa_key() {
-        let certificate = crate::signature::tests::self_signed_certificate(&key());
+        let certificate = self_signed_certificate(&key());
 
         let read = IdpCertificate::from_certificate(certificate.as_bytes());
 
-        assert!(read.is_ok());
+        assert_matches!(read, Ok(_));
     }
 
     #[test]

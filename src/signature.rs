@@ -66,6 +66,10 @@ type Scope<'a> = Vec<(&'a str, &'a str)>;
 /// Where the document is not one assertion, the signature is not the
 /// profile above or holds anything else, its digest does not match the
 /// assertion, or its value does not verify with the key.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "the signature crate's error is opaque on purpose: what failed is said here"
+)]
 pub fn verify<'a>(
     document: &'a Element,
     key: &PublicKey,
@@ -75,8 +79,8 @@ pub fn verify<'a>(
         .attribute("ID")
         .ok_or_else(|| AuthenticateError::new("the assertion has no ID to sign"))?;
 
-    let signatures: Vec<&Element> = assertion.children_named("Signature").collect();
-    let [signature] = signatures.as_slice() else {
+    let mut signatures = assertion.children_named("Signature");
+    let (Some(signature), None) = (signatures.next(), signatures.next()) else {
         return Err(AuthenticateError::new(
             "the assertion does not carry exactly one Signature as its child",
         ));
@@ -117,13 +121,13 @@ fn assertion_of(document: &Element) -> Result<(&Element, Scope<'_>), Authenticat
             "the document is neither an Assertion nor a Response",
         ));
     }
-    let assertions: Vec<&Element> = document.children_named("Assertion").collect();
-    match assertions.as_slice() {
-        [assertion] => Ok((assertion, scope_of(&[], document))),
-        [] => Err(AuthenticateError::new(
+    let mut assertions = document.children_named("Assertion");
+    match (assertions.next(), assertions.next()) {
+        (Some(assertion), None) => Ok((assertion, scope_of(&[], document))),
+        (None, _) => Err(AuthenticateError::new(
             "the Response carries no Assertion as its child",
         )),
-        _ => Err(AuthenticateError::new(
+        (Some(_), Some(_)) => Err(AuthenticateError::new(
             "the Response carries more than one Assertion, and this gate does not choose",
         )),
     }
@@ -224,8 +228,8 @@ fn check_reference<'a>(
     signed_info: &'a Element,
     id: &str,
 ) -> Result<&'a Element, AuthenticateError> {
-    let references: Vec<&Element> = signed_info.children_named("Reference").collect();
-    let [reference] = references.as_slice() else {
+    let mut references = signed_info.children_named("Reference");
+    let (Some(reference), None) = (references.next(), references.next()) else {
         return Err(AuthenticateError::new(
             "the SignedInfo does not have exactly one Reference, which this profile requires",
         ));
@@ -277,9 +281,10 @@ fn check_digest(
         .child("DigestValue")
         .map(Element::text)
         .ok_or_else(|| AuthenticateError::new("the Reference carries no DigestValue"))?;
-    let claimed = codec::base64::decode(claimed.trim())
-        .map_err(|_| AuthenticateError::new("the DigestValue is not base64"))?;
-    if digest[..] != claimed[..] {
+    let claimed = codec::base64::decode(claimed.trim()).map_err(|cause| {
+        AuthenticateError::new(format!("the DigestValue is not base64: {cause}"))
+    })?;
+    if digest.as_slice() != claimed.as_slice() {
         return Err(AuthenticateError::new(
             "the assertion's digest does not match the signed DigestValue: it was altered, \
              or its canonical form is one this gate does not reproduce",
@@ -294,7 +299,7 @@ fn decode(signature: &Element, local: &str) -> Result<Vec<u8>, AuthenticateError
         .map(Element::text)
         .ok_or_else(|| AuthenticateError::new(format!("the Signature carries no {local}")))?;
     codec::base64::decode(&text.split_whitespace().collect::<String>())
-        .map_err(|_| AuthenticateError::new(format!("the {local} is not base64")))
+        .map_err(|cause| AuthenticateError::new(format!("the {local} is not base64: {cause}")))
 }
 
 /// The namespaces in scope at an element, its own added to what it
@@ -315,6 +320,7 @@ pub(crate) mod tests {
     use rsa::PrivateKey;
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
+    use std::assert_matches;
 
     const SAML_NS: &str = "urn:oasis:names:tc:SAML:2.0:assertion";
 
@@ -341,9 +347,8 @@ pub(crate) mod tests {
             )
         };
         // Digest over the assertion with an empty Signature element removed.
-        let without = Element::parse(&assertion("<ds:Signature></ds:Signature>"))
+        let mut bare = Element::parse(&assertion("<ds:Signature></ds:Signature>"))
             .expect("the document should parse");
-        let mut bare = without.clone();
         bare.remove_child(&|element| element.local() == "Signature");
         let digest = codec::base64::encode(&Sha256::digest(bare.canonical(&[]).as_bytes()));
 
@@ -411,12 +416,15 @@ pub(crate) mod tests {
         if content.len() < 0x80 {
             element.push(u8::try_from(content.len()).expect("a short length should fit a byte"));
         } else {
-            let length = u32::try_from(content.len())
+            let length: Vec<u8> = u32::try_from(content.len())
                 .expect("a test element's length should fit four bytes")
-                .to_be_bytes();
-            let start = length.iter().take_while(|octet| **octet == 0).count();
-            element.push(0x80 | u8::try_from(4 - start).expect("at most four bytes should count"));
-            element.extend_from_slice(&length[start..]);
+                .to_be_bytes()
+                .into_iter()
+                .skip_while(|octet| *octet == 0)
+                .collect();
+            element
+                .push(0x80 | u8::try_from(length.len()).expect("at most four bytes should count"));
+            element.extend_from_slice(&length);
         }
         element.extend_from_slice(content);
         element
@@ -435,7 +443,7 @@ pub(crate) mod tests {
             0x06,
             &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
         );
-        let mut algorithm = sha256_rsa.clone();
+        let mut algorithm = sha256_rsa;
         algorithm.extend(der(0x05, &[])); // NULL
         let algorithm = der(0x30, &algorithm);
         let name = der(0x30, &[]);
@@ -463,7 +471,7 @@ pub(crate) mod tests {
         let wrapped = body
             .as_bytes()
             .chunks(64)
-            .map(|line| core::str::from_utf8(line).expect("base64 should be ASCII"))
+            .map(|line| str::from_utf8(line).expect("base64 should be ASCII"))
             .collect::<Vec<_>>()
             .join("\n");
         format!("-----BEGIN CERTIFICATE-----\n{wrapped}\n-----END CERTIFICATE-----\n")
@@ -518,7 +526,7 @@ pub(crate) mod tests {
         let xml = signed_with(&private, "_a1", "<saml:Issuer>idp</saml:Issuer>", key_info);
         let document = Element::parse(&xml).expect("the document should parse");
 
-        assert!(verify(&document, &public).is_ok());
+        assert_matches!(verify(&document, &public), Ok(_));
     }
 
     #[test]
