@@ -54,7 +54,9 @@ const KEY_INFO: [&str; 12] = [
     "Exponent",
 ];
 
-type Scope = Vec<(String, String)>;
+/// The namespaces in scope, prefix then URI, borrowed from the elements
+/// that declare them.
+type Scope<'a> = Vec<(&'a str, &'a str)>;
 
 /// Verify the assertion's enveloped signature against `key`, and answer
 /// with the assertion it covers.
@@ -87,7 +89,7 @@ pub fn verify<'a>(
 
     check_methods(signed_info)?;
     let reference = check_reference(signed_info, id)?;
-    check_digest(assertion, &inherited, reference)?;
+    check_digest(assertion, &inherited, signature, reference)?;
 
     let signature_value = decode(signature, "SignatureValue")?;
     let canonical = signed_info.canonical(&scope);
@@ -106,7 +108,7 @@ pub fn verify<'a>(
 
 /// The one assertion: the document itself, or a `Response`'s one
 /// `Assertion` child, with the namespaces in scope above it.
-fn assertion_of(document: &Element) -> Result<(&Element, Scope), AuthenticateError> {
+fn assertion_of(document: &Element) -> Result<(&Element, Scope<'_>), AuthenticateError> {
     if document.local() == "Assertion" {
         return Ok((document, Vec::new()));
     }
@@ -129,7 +131,7 @@ fn assertion_of(document: &Element) -> Result<(&Element, Scope), AuthenticateErr
 
 /// `SignedInfo`, `SignatureValue` and at most a bare `KeyInfo`, in that
 /// order, every element in the XML-DSig namespace, and no text between.
-fn check_shape(signature: &Element, scope: &Scope) -> Result<(), AuthenticateError> {
+fn check_shape(signature: &Element, scope: &[(&str, &str)]) -> Result<(), AuthenticateError> {
     let names: Vec<&str> = signature.elements().map(Element::local).collect();
     if !matches!(
         names.as_slice(),
@@ -158,13 +160,16 @@ fn check_shape(signature: &Element, scope: &Scope) -> Result<(), AuthenticateErr
 
 /// Every element under `element`, itself included, is in the XML-DSig
 /// namespace.
-fn in_dsig(element: &Element, scope: &Scope) -> Result<(), AuthenticateError> {
+fn in_dsig<'a>(
+    element: &'a Element,
+    scope: &[(&'a str, &'a str)],
+) -> Result<(), AuthenticateError> {
     let scope = scope_of(scope, element);
     let namespace = scope
         .iter()
         .rev()
-        .find(|(prefix, _)| prefix == element.prefix())
-        .map(|(_, uri)| uri.as_str());
+        .find(|&&(prefix, _)| prefix == element.prefix())
+        .map(|&(_, uri)| uri);
     if namespace != Some(DSIG) {
         return Err(AuthenticateError::new(format!(
             "the Signature holds '{}', which is not in the XML-DSig namespace",
@@ -226,29 +231,24 @@ fn check_reference<'a>(
         ));
     };
     let uri = reference.attribute("URI").unwrap_or_default();
-    if uri != format!("#{id}") {
+    if uri.strip_prefix('#') != Some(id) {
         return Err(AuthenticateError::new(format!(
             "the signature's Reference is '{uri}' and not the assertion '#{id}'"
         )));
     }
-    let transforms: Vec<String> = reference
+    let transforms: Vec<&str> = reference
         .child("Transforms")
         .into_iter()
         .flat_map(|transforms| transforms.children_named("Transform"))
-        .map(|element| {
-            element
-                .attribute("Algorithm")
-                .unwrap_or_default()
-                .to_string()
-        })
+        .map(|element| element.attribute("Algorithm").unwrap_or_default())
         .collect();
-    let enveloped = transforms.iter().any(|algorithm| algorithm == ENVELOPED);
+    let enveloped = transforms.contains(&ENVELOPED);
     let canonical = transforms
         .iter()
         .any(|algorithm| algorithm.contains(EXC_C14N));
     let unknown = transforms
         .iter()
-        .find(|algorithm| *algorithm != ENVELOPED && !algorithm.contains(EXC_C14N));
+        .find(|&&algorithm| algorithm != ENVELOPED && !algorithm.contains(EXC_C14N));
     if let Some(other) = unknown {
         return Err(AuthenticateError::new(format!(
             "the Reference carries the transform '{other}', which this gate does not apply"
@@ -262,14 +262,15 @@ fn check_reference<'a>(
     Ok(reference)
 }
 
+/// The digest of `assertion` with its one `signature` left out, as the
+/// enveloped-signature transform takes it out, is the one `reference` signs.
 fn check_digest(
     assertion: &Element,
-    inherited: &[(String, String)],
+    inherited: &[(&str, &str)],
+    signature: &Element,
     reference: &Element,
 ) -> Result<(), AuthenticateError> {
-    let mut signed = assertion.clone();
-    signed.remove_child(&|element| element.local() == "Signature");
-    let canonical = signed.canonical(inherited);
+    let canonical = assertion.canonical_without(inherited, signature);
     let digest = Sha256::digest(canonical.as_bytes());
 
     let claimed = reference
@@ -298,11 +299,12 @@ fn decode(signature: &Element, local: &str) -> Result<Vec<u8>, AuthenticateError
 
 /// The namespaces in scope at an element, its own added to what it
 /// inherited.
-fn scope_of(inherited: &[(String, String)], element: &Element) -> Scope {
+fn scope_of<'a>(inherited: &[(&'a str, &'a str)], element: &'a Element) -> Scope<'a> {
     let mut scope = inherited.to_vec();
     for (prefix, uri) in &element.namespaces {
-        scope.retain(|(known, _)| known != prefix);
-        scope.push((prefix.clone(), uri.clone()));
+        let prefix = prefix.as_str();
+        scope.retain(|&(known, _)| known != prefix);
+        scope.push((prefix, uri.as_str()));
     }
     scope
 }
@@ -339,17 +341,15 @@ pub(crate) mod tests {
             )
         };
         // Digest over the assertion with an empty Signature element removed.
-        let without = Element::parse(&assertion("<ds:Signature></ds:Signature>")).expect("xml");
+        let without = Element::parse(&assertion("<ds:Signature></ds:Signature>"))
+            .expect("the document should parse");
         let mut bare = without.clone();
         bare.remove_child(&|element| element.local() == "Signature");
         let digest = codec::base64::encode(&Sha256::digest(bare.canonical(&[]).as_bytes()));
 
         let signed_info = signed_info(id, &digest);
         // Canonical SignedInfo, in scope: saml and ds from the Assertion.
-        let scope = [
-            ("saml".to_string(), SAML_NS.to_string()),
-            ("ds".to_string(), DSIG.to_string()),
-        ];
+        let scope = [("saml", SAML_NS), ("ds", DSIG)];
         let element = Element::parse(&format!(
             concat!(
                 r#"<saml:Assertion xmlns:saml="{SAML_NS}" xmlns:ds="{DS_NS}">"#,
@@ -359,8 +359,11 @@ pub(crate) mod tests {
             DS_NS = DSIG,
             signed_info = signed_info
         ))
-        .expect("xml");
-        let canonical = element.child("SignedInfo").expect("si").canonical(&scope);
+        .expect("the document should parse");
+        let canonical = element
+            .child("SignedInfo")
+            .expect("the assertion should hold the SignedInfo")
+            .canonical(&scope);
         let signer = SigningKey::<Sha256>::new(key.clone());
         let value = codec::base64::encode(&signer.sign(canonical.as_bytes()).to_vec());
         let signature = format!(
@@ -398,20 +401,21 @@ pub(crate) mod tests {
     }
 
     fn key() -> PrivateKey {
-        PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("a key")
+        PrivateKey::new(&mut rand::rngs::SysRng, 2048)
+            .expect("an RSA key should be made from the system's random source")
     }
 
     /// One DER element.
     fn der(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut element = vec![tag];
         if content.len() < 0x80 {
-            element.push(u8::try_from(content.len()).expect("short"));
+            element.push(u8::try_from(content.len()).expect("a short length should fit a byte"));
         } else {
             let length = u32::try_from(content.len())
-                .expect("a length")
+                .expect("a test element's length should fit four bytes")
                 .to_be_bytes();
             let start = length.iter().take_while(|octet| **octet == 0).count();
-            element.push(0x80 | u8::try_from(4 - start).expect("at most four"));
+            element.push(0x80 | u8::try_from(4 - start).expect("at most four bytes should count"));
             element.extend_from_slice(&length[start..]);
         }
         element.extend_from_slice(content);
@@ -424,7 +428,7 @@ pub(crate) mod tests {
         use rsa::pkcs8::EncodePublicKey;
         let spki = PublicKey::from(private)
             .to_public_key_der()
-            .expect("an SPKI")
+            .expect("the public key should write as an SPKI")
             .as_bytes()
             .to_vec();
         let sha256_rsa = der(
@@ -459,7 +463,7 @@ pub(crate) mod tests {
         let wrapped = body
             .as_bytes()
             .chunks(64)
-            .map(|line| core::str::from_utf8(line).expect("ascii"))
+            .map(|line| core::str::from_utf8(line).expect("base64 should be ASCII"))
             .collect::<Vec<_>>()
             .join("\n");
         format!("-----BEGIN CERTIFICATE-----\n{wrapped}\n-----END CERTIFICATE-----\n")
@@ -470,9 +474,9 @@ pub(crate) mod tests {
         let private = key();
         let public = PublicKey::from(&private);
         let xml = signed_assertion(&private, "_a1", "<saml:Issuer>idp</saml:Issuer>");
-        let document = Element::parse(&xml).expect("xml");
+        let document = Element::parse(&xml).expect("the document should parse");
 
-        let assertion = verify(&document, &public).expect("verified");
+        let assertion = verify(&document, &public).expect("the signature should verify");
 
         assert_eq!(assertion.attribute("ID"), Some("_a1"));
     }
@@ -491,9 +495,10 @@ pub(crate) mod tests {
             format!("<ds:KeyInfo><ds:X509Data>{planted}</ds:X509Data></ds:KeyInfo>"),
         ] {
             let xml = signed_with(&private, "_a1", "<saml:Issuer>idp</saml:Issuer>", &extra);
-            let document = Element::parse(&xml).expect("xml");
+            let document = Element::parse(&xml).expect("the document should parse");
 
-            let failure = verify(&document, &public).expect_err("wrapped");
+            let failure =
+                verify(&document, &public).expect_err("a wrapped assertion should be refused");
 
             assert!(
                 failure.message.contains("Signature holds")
@@ -511,7 +516,7 @@ pub(crate) mod tests {
         let key_info = "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>MIIB</ds:X509Certificate>\
              </ds:X509Data></ds:KeyInfo>";
         let xml = signed_with(&private, "_a1", "<saml:Issuer>idp</saml:Issuer>", key_info);
-        let document = Element::parse(&xml).expect("xml");
+        let document = Element::parse(&xml).expect("the document should parse");
 
         assert!(verify(&document, &public).is_ok());
     }
@@ -524,9 +529,9 @@ pub(crate) mod tests {
         let forged = format!(r#"<saml:Assertion xmlns:saml="{SAML_NS}" ID="_evil"/>"#);
         let xml =
             format!("<samlp:Response xmlns:samlp=\"urn:p\">{forged}{signed}</samlp:Response>");
-        let document = Element::parse(&xml).expect("xml");
+        let document = Element::parse(&xml).expect("the document should parse");
 
-        let failure = verify(&document, &public).expect_err("two assertions");
+        let failure = verify(&document, &public).expect_err("a second assertion should be refused");
 
         assert!(
             failure.message.contains("more than one Assertion"),
@@ -540,9 +545,9 @@ pub(crate) mod tests {
         let public = PublicKey::from(&private);
         let xml = signed_assertion(&private, "_a1", "<saml:Issuer>idp</saml:Issuer>")
             .replace("idp", "evil");
-        let document = Element::parse(&xml).expect("xml");
+        let document = Element::parse(&xml).expect("the document should parse");
 
-        let failure = verify(&document, &public).expect_err("refused");
+        let failure = verify(&document, &public).expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("digest does not match"));
     }
@@ -551,9 +556,9 @@ pub(crate) mod tests {
     fn a_signature_by_another_key_does_not_verify() {
         let public = PublicKey::from(&key());
         let xml = signed_assertion(&key(), "_a1", "<saml:Issuer>idp</saml:Issuer>");
-        let document = Element::parse(&xml).expect("xml");
+        let document = Element::parse(&xml).expect("the document should parse");
 
-        let failure = verify(&document, &public).expect_err("refused");
+        let failure = verify(&document, &public).expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("does not verify with the IdP"));
     }
@@ -564,9 +569,9 @@ pub(crate) mod tests {
         let public = PublicKey::from(&private);
         let xml = signed_assertion(&private, "_a1", "<saml:Issuer>idp</saml:Issuer>")
             .replace("#_a1", "#_other");
-        let document = Element::parse(&xml).expect("xml");
+        let document = Element::parse(&xml).expect("the document should parse");
 
-        let failure = verify(&document, &public).expect_err("refused");
+        let failure = verify(&document, &public).expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("Reference"));
     }
