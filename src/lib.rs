@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A Party's bytes and text are read here: every offset, length and index is
+// checked and refused when it does not fit, never wrapped or a panic.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Authenticate by saml: verifies an assertion's signature and conditions
 //! against the `IdP` certificate.
@@ -50,6 +53,9 @@ pub mod xml;
 
 pub use xml::Element;
 
+use std::borrow::Cow;
+use std::fmt;
+
 use authenticate::claims::{self, Expected};
 use authenticate::clock::Clock;
 use authenticate::mechanism;
@@ -59,7 +65,7 @@ use codec::civil::CivilTime;
 use context::Verified;
 use identify::Presented;
 use identify::UserPrincipalName;
-use identify::evidence::{self, SAML_ASSERTION};
+use identify::evidence::SAML_ASSERTION;
 use identify::saml;
 use rsa::PublicKey;
 use rsa::pkcs8::DecodePublicKey;
@@ -81,13 +87,15 @@ impl IdpCertificate {
     /// Where the bytes are not an X.509 certificate, or its key is not RSA.
     pub fn from_certificate(certificate: &[u8]) -> Result<Self, AuthenticateError> {
         let der = to_der(certificate)?;
-        let parsed = Certificate::read(&der).map_err(|_| {
-            AuthenticateError::new("the IdP certificate is not an X.509 certificate")
+        let parsed = Certificate::read(&der).map_err(|cause| {
+            AuthenticateError::new(format!(
+                "the IdP certificate is not an X.509 certificate: {cause}"
+            ))
         })?;
-        let key = PublicKey::from_public_key_der(&parsed.public_key_info).map_err(|_| {
-            AuthenticateError::new(
-                "the IdP certificate's key is not RSA, which is all this gate reads",
-            )
+        let key = PublicKey::from_public_key_der(&parsed.public_key_info).map_err(|cause| {
+            AuthenticateError::new(format!(
+                "the IdP certificate's key is not RSA, which is all this gate reads: {cause}"
+            ))
         })?;
         Ok(Self { key })
     }
@@ -103,15 +111,16 @@ impl IdpCertificate {
 /// The certificate's DER: its first `CERTIFICATE` block where the bytes
 /// are PEM (`codec::pem`, the estate's one reader), the bytes as they are
 /// otherwise.
-fn to_der(bytes: &[u8]) -> Result<Vec<u8>, AuthenticateError> {
-    let text = core::str::from_utf8(bytes).unwrap_or_default();
+fn to_der(bytes: &[u8]) -> Result<Cow<'_, [u8]>, AuthenticateError> {
+    let text = str::from_utf8(bytes).unwrap_or_default();
     if !text.contains("-----BEGIN ") {
-        return Ok(bytes.to_vec());
+        return Ok(Cow::Borrowed(bytes));
     }
     codec::pem::decode("CERTIFICATE", text)
         .map_err(|failure| AuthenticateError::new(format!("the PEM certificate: {failure}")))?
         .into_iter()
         .next()
+        .map(Cow::Owned)
         .ok_or_else(|| AuthenticateError::new("the PEM holds no CERTIFICATE"))
 }
 
@@ -127,6 +136,18 @@ pub struct Verifier {
     principal: Option<UserPrincipalName>,
     clock: Clock,
     spent: Replay,
+}
+
+/// The certificate, the issuer and audience and the account expected; the
+/// clock and the assertions spent are its own.
+impl fmt::Debug for Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verifier")
+            .field("certificate", &self.certificate)
+            .field("expected", &self.expected)
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Verifier {
@@ -242,12 +263,14 @@ impl Verifier {
             ));
         }
         restrictions.try_for_each(|restriction| {
-            let named: Vec<String> = restriction
+            let named: Vec<Cow<'_, str>> = restriction
                 .children_named("Audience")
-                .map(|audience| audience.text().trim().to_string())
+                .map(Element::text)
                 .collect();
-            self.expected
-                .addressed("the assertion", named.iter().map(String::as_str))
+            self.expected.addressed(
+                "the assertion",
+                named.iter().map(|audience| audience.trim()),
+            )
         })
     }
 
@@ -285,12 +308,16 @@ impl Authenticator for Verifier {
     }
 
     fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
-        let encoded = presented.proof(evidence::SAML_ASSERTION).ok_or_else(|| {
+        let encoded = presented.proof(SAML_ASSERTION).ok_or_else(|| {
             AuthenticateError::new(format!("no {SAML_ASSERTION} proof was presented"))
         })?;
         let bytes = saml::decode(encoded)?;
-        let xml = String::from_utf8(bytes)
-            .map_err(|_| AuthenticateError::new("the SAML assertion is not UTF-8 XML"))?;
+        let xml = String::from_utf8(bytes).map_err(|cause| {
+            AuthenticateError::new(format!(
+                "the SAML assertion is not UTF-8 XML: {}",
+                cause.utf8_error()
+            ))
+        })?;
         if xml.contains("EncryptedAssertion") {
             return Err(AuthenticateError::new(
                 "the SAML response carries an EncryptedAssertion, which this gate cannot open",
@@ -349,8 +376,9 @@ fn instant(text: &str) -> Result<i64, AuthenticateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signature::tests::signed_assertion;
+    use crate::signature::tests::{self_signed_certificate, signed_assertion, signed_with};
     use rsa::PrivateKey;
+    use std::assert_matches;
     use std::fmt::Write as _;
 
     const NOW: i64 = 1_800_000_000; // 2027-01-15T08:00:00Z.
@@ -358,7 +386,8 @@ mod tests {
     const AUDIENCE: &str = "https://xmip.example/acs";
 
     fn key() -> PrivateKey {
-        PrivateKey::new(&mut rand::rngs::SysRng, 2048).expect("a key")
+        PrivateKey::new(&mut rand::rngs::SysRng, 2048)
+            .expect("an RSA key should be made from the system's random source")
     }
 
     fn body(subject: &str, not_before: &str, not_after: &str) -> String {
@@ -383,8 +412,9 @@ mod tests {
 
     fn verifier(private: &PrivateKey) -> Verifier {
         let certificate = IdpCertificate::from_public_key(PublicKey::from(private));
-        Verifier::new(certificate, Expected::new(ISSUER, AUDIENCE).expect("both"))
-            .with_clock(|| NOW)
+        let expected =
+            Expected::new(ISSUER, AUDIENCE).expect("an issuer and an audience should be expected");
+        Verifier::new(certificate, expected).with_clock(|| NOW)
     }
 
     fn within_window(subject: &str) -> String {
@@ -400,18 +430,13 @@ mod tests {
             "<ds:Object><saml:Subject><saml:NameID>admin</saml:NameID>",
             "</saml:Subject></ds:Object>"
         );
-        let xml = crate::signature::tests::signed_with(
-            &private,
-            "_a1",
-            &within_window("party-x"),
-            planted,
-        );
-        let claim = Presented::passed(mechanism::saml(), "admin").with_proof(
-            evidence::SAML_ASSERTION,
-            codec::base64::encode(xml.as_bytes()),
-        );
+        let xml = signed_with(&private, "_a1", &within_window("party-x"), planted);
+        let claim = Presented::passed(mechanism::saml(), "admin")
+            .with_proof(SAML_ASSERTION, codec::base64::encode(xml.as_bytes()));
 
-        let failure = verifier(&private).verify(&claim).expect_err("wrapped");
+        let failure = verifier(&private)
+            .verify(&claim)
+            .expect_err("a wrapped assertion should be refused");
 
         assert!(failure.message.contains("Signature holds"), "{failure}");
     }
@@ -423,10 +448,13 @@ mod tests {
         let xml = signed_assertion(&private, "_a1", &within_window("party-x"));
 
         assert_eq!(
-            gate.verify(&presented(&xml)).expect("proven"),
+            gate.verify(&presented(&xml))
+                .expect("the assertion should be proven"),
             Verified::Proven
         );
-        let replay = gate.verify(&presented(&xml)).expect_err("a replay");
+        let replay = gate
+            .verify(&presented(&xml))
+            .expect_err("an assertion presented again should be refused");
 
         assert!(replay.message.contains("'_a1'"), "{replay}");
         assert!(replay.message.contains("replay"), "{replay}");
@@ -446,20 +474,18 @@ mod tests {
 
         let conditions = verifier(&private)
             .verify(&presented(&signed_assertion(&private, "_a1", bare)))
-            .expect_err("no Conditions");
+            .expect_err("an assertion without Conditions should be refused");
         let bearer = verifier(&private)
             .verify(&presented(&signed_assertion(&private, "_a2", &unconfirmed)))
-            .expect_err("no bearer");
+            .expect_err("an assertion without a bearer confirmation should be refused");
 
         assert!(conditions.message.contains("no Conditions"), "{conditions}");
         assert!(bearer.message.contains("bearer"), "{bearer}");
     }
 
     fn presented(assertion: &str) -> Presented {
-        Presented::passed(mechanism::saml(), "party-x").with_proof(
-            evidence::SAML_ASSERTION,
-            codec::base64::encode(assertion.as_bytes()),
-        )
+        Presented::passed(mechanism::saml(), "party-x")
+            .with_proof(SAML_ASSERTION, codec::base64::encode(assertion.as_bytes()))
     }
 
     #[test]
@@ -471,7 +497,9 @@ mod tests {
             &body("party-x", "2027-01-15T07:00:00Z", "2027-01-15T09:00:00Z"),
         );
 
-        let verified = verifier(&private).verify(&presented(&xml)).expect("proven");
+        let verified = verifier(&private)
+            .verify(&presented(&xml))
+            .expect("the assertion should be proven");
 
         assert_eq!(verified, Verified::Proven);
     }
@@ -485,7 +513,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         let mut body = body(subject, "2027-01-15T07:00:00Z", "2027-01-15T09:00:00Z");
         if let Some(upn) = upn {
-            let _ = write!(
+            write!(
                 body,
                 concat!(
                     r#"<saml:AttributeStatement><saml:Attribute Name="{}">"#,
@@ -493,21 +521,20 @@ mod tests {
                     r#"</saml:Attribute></saml:AttributeStatement>"#
                 ),
                 UPN, upn
-            );
+            )
+            .expect("writing to a String should not fail");
         }
         let id = format!(
             "_n{}",
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let xml = signed_assertion(private, &id, &body);
-        Presented::passed(mechanism::saml(), subject).with_proof(
-            evidence::SAML_ASSERTION,
-            codec::base64::encode(xml.as_bytes()),
-        )
+        Presented::passed(mechanism::saml(), subject)
+            .with_proof(SAML_ASSERTION, codec::base64::encode(xml.as_bytes()))
     }
 
     fn jane() -> UserPrincipalName {
-        UserPrincipalName::parse("jane@partyx").expect("a name")
+        UserPrincipalName::parse("jane@partyx").expect("the principal should be a name")
     }
 
     #[test]
@@ -517,9 +544,14 @@ mod tests {
         let by_name_id = naming(&private, "PARTYX\\Jane", None);
         let by_attribute = naming(&private, "party-x", Some("Jane@PartyX"));
 
-        assert_eq!(gate.verify(&by_name_id).expect("proven"), Verified::Proven);
         assert_eq!(
-            gate.verify(&by_attribute).expect("proven"),
+            gate.verify(&by_name_id)
+                .expect("the assertion should be proven"),
+            Verified::Proven
+        );
+        assert_eq!(
+            gate.verify(&by_attribute)
+                .expect("the assertion should be proven"),
             Verified::Proven
         );
     }
@@ -531,8 +563,12 @@ mod tests {
         let other = naming(&private, "mallory@partyx", None);
         let unnamed = naming(&private, "party-x", None);
 
-        let refused = gate.verify(&other).expect_err("refused");
-        let missing = gate.verify(&unnamed).expect_err("refused");
+        let refused = gate
+            .verify(&other)
+            .expect_err("the assertion should be refused");
+        let missing = gate
+            .verify(&unnamed)
+            .expect_err("the assertion should be refused");
 
         assert_eq!(
             refused.message,
@@ -552,7 +588,7 @@ mod tests {
 
         let failure = verifier(&key())
             .verify(&presented(&xml))
-            .expect_err("refused");
+            .expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("does not verify with the IdP"));
     }
@@ -568,7 +604,7 @@ mod tests {
 
         let failure = verifier(&private)
             .verify(&presented(&xml))
-            .expect_err("refused");
+            .expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("expired at"));
     }
@@ -587,7 +623,7 @@ mod tests {
         // signed assertion; either way it is refused, never passed.
         let failure = verifier(&private)
             .verify(&presented(&assertion))
-            .expect_err("refused");
+            .expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("digest does not match"));
     }
@@ -607,7 +643,7 @@ mod tests {
 
         let failure = verifier(&private)
             .verify(&presented(&xml))
-            .expect_err("refused");
+            .expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("subject is not the claimed value"));
     }
@@ -615,13 +651,15 @@ mod tests {
     #[test]
     fn an_encrypted_assertion_is_refused_rather_than_passed() {
         let claim = Presented::passed(mechanism::saml(), "party-x").with_proof(
-            evidence::SAML_ASSERTION,
+            SAML_ASSERTION,
             codec::base64::encode(
                 "<samlp:Response><EncryptedAssertion/></samlp:Response>".as_bytes(),
             ),
         );
 
-        let failure = verifier(&key()).verify(&claim).expect_err("refused");
+        let failure = verifier(&key())
+            .verify(&claim)
+            .expect_err("the assertion should be refused");
 
         assert!(failure.message.contains("EncryptedAssertion"));
     }
@@ -633,7 +671,7 @@ mod tests {
 
         assert!(
             gate.verify(&bare)
-                .expect_err("refused")
+                .expect_err("the assertion should be refused")
                 .message
                 .contains("saml.assertion")
         );
@@ -641,17 +679,23 @@ mod tests {
 
     #[test]
     fn an_idp_certificate_in_pem_is_read_for_its_rsa_key() {
-        let certificate = crate::signature::tests::self_signed_certificate(&key());
+        let certificate = self_signed_certificate(&key());
 
         let read = IdpCertificate::from_certificate(certificate.as_bytes());
 
-        assert!(read.is_ok());
+        assert_matches!(read, Ok(_));
     }
 
     #[test]
     fn a_saml_datetime_is_seconds_since_the_epoch() {
-        assert_eq!(instant("2027-01-15T08:00:00Z").expect("time"), NOW);
-        assert_eq!(instant("2027-01-15T08:00:00.500Z").expect("time"), NOW);
+        assert_eq!(
+            instant("2027-01-15T08:00:00Z").expect("a UTC SAML dateTime should read"),
+            NOW
+        );
+        assert_eq!(
+            instant("2027-01-15T08:00:00.500Z").expect("a UTC SAML dateTime should read"),
+            NOW
+        );
         assert!(instant("2027-01-15 08:00:00").is_err());
     }
 }

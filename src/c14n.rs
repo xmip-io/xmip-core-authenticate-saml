@@ -14,49 +14,64 @@ use crate::xml::{Element, Node};
 
 impl Element {
     /// Exclusive canonical form, given the namespaces in scope from ancestors
-    /// this element is being canonicalized apart from (empty for a whole
-    /// document).
+    /// this element is being canonicalized apart from, prefix then URI
+    /// (empty for a whole document).
     #[must_use]
-    pub fn canonical(&self, in_scope: &[(String, String)]) -> String {
+    pub fn canonical(&self, in_scope: &[(&str, &str)]) -> String {
         let mut out = String::new();
-        self.render(in_scope, &[], &mut out);
+        self.render(in_scope, &[], None, &mut out);
         out
     }
 
-    fn render(
-        &self,
-        inherited: &[(String, String)],
-        rendered: &[(String, String)],
+    /// Exclusive canonical form with `left_out`, one of this element's own
+    /// children, left out: the enveloped-signature transform, which takes
+    /// the assertion's `Signature` out before the digest.
+    #[must_use]
+    pub fn canonical_without(&self, in_scope: &[(&str, &str)], left_out: &Self) -> String {
+        let mut out = String::new();
+        self.render(in_scope, &[], Some(left_out), &mut out);
+        out
+    }
+
+    /// This element into `out`, `inherited` the namespaces in scope above
+    /// it and `rendered` those an ancestor already declared; `left_out`, a
+    /// child, is not rendered.
+    fn render<'a>(
+        &'a self,
+        inherited: &[(&'a str, &'a str)],
+        rendered: &[(&'a str, &'a str)],
+        left_out: Option<&Self>,
         out: &mut String,
     ) {
         let mut scope = inherited.to_vec();
         for (prefix, uri) in &self.namespaces {
-            scope.retain(|(known, _)| known != prefix);
-            scope.push((prefix.clone(), uri.clone()));
+            let prefix = prefix.as_str();
+            scope.retain(|&(known, _)| known != prefix);
+            scope.push((prefix, uri.as_str()));
         }
 
-        let mut used: Vec<String> = vec![self.prefix().to_string()];
-        for (name, _) in &self.attributes {
-            if let Some((prefix, _)) = name.split_once(':') {
-                used.push(prefix.to_string());
-            }
-        }
-        let mut emit: Vec<(String, String)> = Vec::new();
-        for prefix in &used {
-            if let Some((_, uri)) = scope.iter().rev().find(|(known, _)| known == prefix) {
-                let already = rendered.iter().any(|(p, u)| p == prefix && u == uri);
-                let queued = emit.iter().any(|(p, _)| p == prefix);
+        let mut used = vec![self.prefix()];
+        used.extend(
+            self.attributes
+                .iter()
+                .filter_map(|(name, _)| name.split_once(':').map(|(prefix, _)| prefix)),
+        );
+        let mut emit: Vec<(&str, &str)> = Vec::new();
+        for prefix in used {
+            if let Some(&(_, uri)) = scope.iter().rev().find(|&&(known, _)| known == prefix) {
+                let already = rendered.iter().any(|&(p, u)| p == prefix && u == uri);
+                let queued = emit.iter().any(|&(p, _)| p == prefix);
                 let empty_default = prefix.is_empty() && uri.is_empty();
                 if !(already || queued || empty_default) {
-                    emit.push((prefix.clone(), uri.clone()));
+                    emit.push((prefix, uri));
                 }
             }
         }
-        emit.sort_by(|(a, _), (b, _)| a.cmp(b));
+        emit.sort_by_key(|&(prefix, _)| prefix);
 
         out.push('<');
         out.push_str(&self.name);
-        for (prefix, uri) in &emit {
+        for &(prefix, uri) in &emit {
             if prefix.is_empty() {
                 out.push_str(" xmlns=\"");
             } else {
@@ -67,9 +82,9 @@ impl Element {
             escape_attribute(uri, out);
             out.push('"');
         }
-        let mut attributes = self.attributes.clone();
-        attributes.sort_by_key(|(name, _)| sort_key(name, &scope));
-        for (name, value) in &attributes {
+        let mut attributes: Vec<&(String, String)> = self.attributes.iter().collect();
+        attributes.sort_by(|(a, _), (b, _)| sort_key(a, &scope).cmp(&sort_key(b, &scope)));
+        for (name, value) in attributes {
             out.push(' ');
             out.push_str(name);
             out.push_str("=\"");
@@ -79,13 +94,15 @@ impl Element {
         out.push('>');
 
         let mut child_rendered = rendered.to_vec();
-        for entry in &emit {
-            child_rendered.retain(|(p, _)| p != &entry.0);
-            child_rendered.push(entry.clone());
+        for &(prefix, uri) in &emit {
+            child_rendered.retain(|&(p, _)| p != prefix);
+            child_rendered.push((prefix, uri));
         }
         for child in &self.children {
             match child {
-                Node::Element(element) => element.render(&scope, &child_rendered, out),
+                Node::Element(element)
+                    if left_out.is_some_and(|skipped| core::ptr::eq(element, skipped)) => {}
+                Node::Element(element) => element.render(&scope, &child_rendered, None, out),
                 Node::Text(text) => escape_text(text, out),
             }
         }
@@ -96,17 +113,17 @@ impl Element {
 }
 
 /// The exc-c14n sort key: namespace URI then local name.
-fn sort_key(name: &str, scope: &[(String, String)]) -> (String, String) {
+fn sort_key<'a>(name: &'a str, scope: &[(&'a str, &'a str)]) -> (&'a str, &'a str) {
     match name.split_once(':') {
         Some((prefix, local)) => {
             let uri = scope
                 .iter()
                 .rev()
-                .find(|(known, _)| known == prefix)
-                .map_or(String::new(), |(_, uri)| uri.clone());
-            (uri, local.to_string())
+                .find(|&&(known, _)| known == prefix)
+                .map_or_default(|&(_, uri)| uri);
+            (uri, local)
         }
-        None => (String::new(), name.to_string()),
+        None => ("", name),
     }
 }
 
@@ -147,13 +164,12 @@ mod tests {
             r##"<ds:SignedInfo xmlns:ds="urn:d"><ds:Reference URI="#_1"/>"##,
             r##"</ds:SignedInfo></saml:Assertion>"##
         ))
-        .expect("parsed");
-        let signed_info = element.child("SignedInfo").expect("signed info");
+        .expect("the document should parse");
+        let signed_info = element
+            .child("SignedInfo")
+            .expect("the assertion should hold a SignedInfo");
 
-        let canonical = signed_info.canonical(&[
-            ("saml".to_string(), "urn:s".to_string()),
-            ("ds".to_string(), "urn:d".to_string()),
-        ]);
+        let canonical = signed_info.canonical(&[("saml", "urn:s"), ("ds", "urn:d")]);
 
         // ds is used and emitted; saml and x are in scope but not used.
         assert!(canonical.starts_with(r#"<ds:SignedInfo xmlns:ds="urn:d">"#));
@@ -164,7 +180,7 @@ mod tests {
     #[test]
     fn text_and_attribute_values_are_escaped_the_canonical_way() {
         let element = Element::parse(r#"<a xmlns="urn:a" t="x&amp;&quot;y">1 &lt; 2 &amp; 3</a>"#)
-            .expect("parsed");
+            .expect("the document should parse");
 
         let canonical = element.canonical(&[]);
 
@@ -172,5 +188,21 @@ mod tests {
             canonical,
             r#"<a xmlns="urn:a" t="x&amp;&quot;y">1 &lt; 2 &amp; 3</a>"#
         );
+    }
+
+    #[test]
+    fn a_child_left_out_is_rendered_as_if_it_were_removed() {
+        let mut element =
+            Element::parse(r#"<A xmlns="u"><Signature>s</Signature><Subject>who</Subject></A>"#)
+                .expect("the document should parse");
+        let signature = element
+            .child("Signature")
+            .expect("the element should hold a Signature");
+
+        let without = element.canonical_without(&[], signature);
+        element.remove_child(&|child| child.local() == "Signature");
+
+        assert_eq!(without, element.canonical(&[]));
+        assert_eq!(without, r#"<A xmlns="u"><Subject>who</Subject></A>"#);
     }
 }

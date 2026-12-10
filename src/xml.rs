@@ -20,6 +20,8 @@
 //! implement the `xml:` attribute inheritance rule; an assertion needing it
 //! does not verify, and [`crate`]'s documentation says so.
 
+use std::borrow::Cow;
+
 use authenticate::AuthenticateError;
 use codec::xml::tree::{self, Document, Options};
 
@@ -153,16 +155,24 @@ impl Element {
             .any(|child| matches!(child, Node::Text(text) if !text.trim().is_empty()))
     }
 
-    /// The concatenated text directly inside this element.
+    /// The concatenated text directly inside this element; borrowed where
+    /// it is one run of text or none.
     #[must_use]
-    pub fn text(&self) -> String {
-        self.children
-            .iter()
-            .filter_map(|child| match child {
-                Node::Text(text) => Some(text.as_str()),
-                Node::Element(_) => None,
-            })
-            .collect()
+    pub fn text(&self) -> Cow<'_, str> {
+        let mut runs = self.children.iter().filter_map(|child| match child {
+            Node::Text(text) => Some(text.as_str()),
+            Node::Element(_) => None,
+        });
+        let Some(first) = runs.next() else {
+            return Cow::Borrowed("");
+        };
+        let Some(second) = runs.next() else {
+            return Cow::Borrowed(first);
+        };
+        let mut joined = String::from(first);
+        joined.push_str(second);
+        joined.extend(runs);
+        Cow::Owned(joined)
     }
 
     /// Remove the first child element for which `predicate` holds; the
@@ -196,12 +206,18 @@ mod tests {
             r#"<?xml version="1.0"?><saml:Assertion xmlns:saml="urn:s" ID="_1"><!-- c -->
                <saml:Issuer>idp</saml:Issuer></saml:Assertion>"#,
         )
-        .expect("parsed");
+        .expect("the document should parse");
 
         assert_eq!(element.local(), "Assertion");
         assert_eq!(element.prefix(), "saml");
         assert_eq!(element.attribute("ID"), Some("_1"));
-        assert_eq!(element.child("Issuer").expect("issuer").text(), "idp");
+        assert_eq!(
+            element
+                .child("Issuer")
+                .expect("the assertion should hold an Issuer")
+                .text(),
+            "idp"
+        );
     }
 
     #[test]
@@ -210,10 +226,13 @@ mod tests {
             "<A><Signature><Object><Subject>planted</Subject></Object></Signature>\
              <Subject><NameID>who</NameID></Subject></A>",
         )
-        .expect("parsed");
+        .expect("the document should parse");
 
         assert_eq!(
-            element.at(&["Subject", "NameID"]).expect("a name").text(),
+            element
+                .at(&["Subject", "NameID"])
+                .expect("the subject should hold a NameID")
+                .text(),
             "who"
         );
         assert_eq!(element.children_named("Subject").count(), 1);
@@ -229,7 +248,7 @@ mod tests {
         );
         let held = format!("{}{}", "<a>".repeat(DEEPEST), "</a>".repeat(DEEPEST));
 
-        let failure = Element::parse(&deep).expect_err("too deep");
+        let failure = Element::parse(&deep).expect_err("nesting past the cap should be refused");
 
         assert!(failure.message.contains("nests deeper"), "{failure}");
         assert!(Element::parse(&held).is_ok());
@@ -237,11 +256,14 @@ mod tests {
 
     #[test]
     fn a_cdata_section_an_instruction_and_a_dtd_are_refused_rather_than_read_wrong() {
-        let failure = Element::parse("<a><![CDATA[x]]></a>").expect_err("refused");
+        let failure =
+            Element::parse("<a><![CDATA[x]]></a>").expect_err("the document should be refused");
         assert!(failure.message.contains("CDATA"));
-        let failure = Element::parse("<a><?pi x?></a>").expect_err("refused");
+        let failure =
+            Element::parse("<a><?pi x?></a>").expect_err("the document should be refused");
         assert!(failure.message.contains("processing instruction"));
-        let failure = Element::parse("<!DOCTYPE a><a/>").expect_err("refused");
+        let failure =
+            Element::parse("<!DOCTYPE a><a/>").expect_err("the document should be refused");
         assert!(failure.message.contains("DTD"));
     }
 
@@ -249,7 +271,7 @@ mod tests {
     fn removing_the_signature_leaves_the_rest_of_the_assertion() {
         let mut element =
             Element::parse(r#"<A xmlns="u"><Signature>s</Signature><Subject>who</Subject></A>"#)
-                .expect("parsed");
+                .expect("the document should parse");
 
         let removed = element.remove_child(&|child| child.local() == "Signature");
 
